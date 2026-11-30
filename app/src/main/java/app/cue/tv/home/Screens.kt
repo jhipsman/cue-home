@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.runtime.key
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -951,9 +952,23 @@ fun Banner(api: CueApi, c: Tile) {
 @Composable
 fun HomeBackdrop(api: CueApi, c: Tile?) {
     if (lightMode()) {
-        // Light mode (a slow TV): a plain background. The big picture and
-        // its two full-screen fades were drawn again with every frame.
-        Box(Modifier.fillMaxSize().background(Background))
+        // Light mode (a slow TV): the picture only behind the top of the
+        // page, changed without a fade, and faded into the background by
+        // one drawing pass over just that part (not the screen-wide fades).
+        Box(Modifier.fillMaxSize().background(Background)) {
+            val area = Modifier.align(Alignment.TopEnd).fillMaxWidth(0.72f).fillMaxHeight(0.62f)
+            c?.backdrop?.let { u ->
+                AsyncImage(model = small(u) ?: u, contentDescription = null, contentScale = ContentScale.Crop, modifier = area)
+            }
+            Box(area.drawWithCache {
+                val side = Brush.horizontalGradient(0f to Background, 0.45f to Background.copy(alpha = 0.55f), 1f to Color.Transparent)
+                val below = Brush.verticalGradient(0.45f to Color.Transparent, 1f to Background)
+                onDrawBehind {
+                    drawRect(side)
+                    drawRect(below)
+                }
+            })
+        }
         return
     }
     Box(Modifier.fillMaxSize().background(Background)) {

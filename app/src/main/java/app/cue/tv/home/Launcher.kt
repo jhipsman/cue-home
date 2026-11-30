@@ -76,6 +76,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 
 // Cue Home's home screen: what you were watching, big, at the top (from Cue
 // or from Netflix and the other apps), then Continue watching, Live TV on
@@ -180,12 +195,12 @@ fun LauncherHome(
     // Held in a box that only the top and the backdrop read, so moving the
     // highlight redraws them, not every row on the screen (that made
     // scrolling choppy on a TV).
-    val spotState = remember { mutableStateOf<Resume?>(null) }
+    val spotState = remember { mutableStateOf<Any?>(null) }
     val firstResume by rememberUpdatedState(resume.firstOrNull())
     val heroTile by rememberUpdatedState(h?.hero)
     LaunchedEffect(Unit) {
         snapshotFlow { (spotState.value ?: firstResume) to heroTile }
-            .distinctUntilChanged { a, b -> a.first?.key == b.first?.key && a.second?.key == b.second?.key }
+            .distinctUntilChanged { a, b -> heroKey(a.first) == heroKey(b.first) && a.second?.key == b.second?.key }
             .collectLatest { (shown, hero) ->
                 // The big picture changes once the highlight has settled,
                 // not at every press while it's moving along a row.
@@ -194,12 +209,14 @@ fun LauncherHome(
                     when (shown) {
                         is Resume.FromCue -> shown.tile
                         is Resume.FromApp -> Tile("app", 0, shown.title, null, null, null, shown.image, null, shown.progress?.toDouble(), null, null, null, false)
-                        null -> hero
+                        is Tile -> shown
+                        is Channel -> null
+                        else -> hero
                     },
                 )
             }
     }
-    val setSpot: (Resume?) -> Unit = remember { { r -> spotState.value = r } }
+    val setSpot: (Any?) -> Unit = remember { { r -> spotState.value = r } }
     // The highlight starts on Continue watching, so it waits for Cue's rows
     // (the apps are read quicker, and would otherwise take it).
     LaunchedEffect(h != null, takeFocus) {
@@ -218,13 +235,14 @@ fun LauncherHome(
     }
     Column(Modifier.fillMaxSize()) {
         TopBar(api)
-        HeroSlot(spotState, resume.firstOrNull(), h?.hero)
+        LocalAccentColor = LocalAccent.current
+        HeroSlot(api, spotState, resume.firstOrNull(), h?.hero)
         CompositionLocalProvider(LocalBringIntoViewSpec provides rememberShelvesSpec()) {
             LazyColumn(Modifier.fillMaxSize().onFocusChanged { inList = it.hasFocus }, state = listState, contentPadding = PaddingValues(top = 4.dp, bottom = 120.dp)) {
                 if (resume.isNotEmpty()) item(key = "resume") {
                     Shelf("Continue watching", "${resume.size} in progress" + if (WatchNext.problem == "permission") " · Cue only (see Settings › Cue Home)" else "") {
                         items(resume, key = { it.key }) { r ->
-                            ResumePill(r, memory, "resume/${r.key}", onFocus = { setSpot(r) }) {
+                            ResumeCard(api, r, memory, "resume/${r.key}", onFocus = { setSpot(r) }) {
                                 when (r) {
                                     is Resume.FromCue -> onCard(r.tile)
                                     is Resume.FromApp -> WatchNext.open(ctx, r.next)
@@ -237,7 +255,7 @@ fun LauncherHome(
                     Shelf("Live TV", "On now") {
                         item(key = "guide") { GuideTile(memory, "live/guide", onFocus = { setSpot(null) }, onClick = openLive) }
                         items(live, key = { it.id }) { ch ->
-                            ChannelPill(api, ch, memory, "live/${ch.id}", onFocus = { setSpot(null) }) { playback.playLive(ch, live) }
+                            ChannelCard(api, ch, memory, "live/${ch.id}", onFocus = { setSpot(ch) }) { playback.playLive(ch, live) }
                         }
                     }
                 }
@@ -257,7 +275,7 @@ fun LauncherHome(
                 }
                 forYou.forEach { r ->
                     item(key = "cue-${r.key}") {
-                        CardRow(r, memory, onFocus = { t -> setSpot(Resume.FromCue(t)) }, onClick = onCard)
+                        CardRow(r, memory, onFocus = { t -> setSpot(t) }, onClick = onCard)
                     }
                 }
             }
@@ -292,8 +310,8 @@ private fun TopBar(api: CueApi) {
 
 // The top, reading the highlight itself (see spotState).
 @Composable
-private fun HeroSlot(spot: State<Resume?>, first: Resume?, forYou: Tile?) {
-    Hero(spot.value ?: first, forYou)
+private fun HeroSlot(api: CueApi, spot: State<Any?>, first: Resume?, forYou: Tile?) {
+    Hero(api, spot.value ?: first, forYou)
 }
 
 // Shelves going up and down: the highlighted row moves to the top of the
@@ -317,37 +335,109 @@ private fun rememberShelvesSpec(): androidx.compose.foundation.gestures.BringInt
     }
 }
 
-// The big words at the top: CONTINUE, the title, where you are in it (in
-// words: its tile below already has the progress bar).
+// The top: what the highlight is on, big. A title: its own logo art (or
+// its name), the year, the episode, the rating and a line about it; another
+// app's: its name and where you are; a channel: what's on, until when and
+// how far through. The picture behind is the page's (HomeBackdrop).
 @Composable
-private fun Hero(resume: Resume?, forYou: Tile?) {
+private fun Hero(api: CueApi, spot: Any?, forYou: Tile?) {
     val light = lightMode()
-    Box(Modifier.fillMaxWidth().height(176.dp).padding(horizontal = Gutter)) {
+    val shown: Any? = spot ?: forYou
+    Box(Modifier.fillMaxWidth().height(168.dp).padding(horizontal = Gutter)) {
         AnimatedContent(
-            targetState = resume to forYou,
-            contentKey = { (r, h) -> r?.key ?: h?.key ?: "" },
+            targetState = shown,
+            contentKey = { heroKey(it) },
             // Light mode: the words change at once (a fade is a few slow frames there).
             transitionSpec = { if (light) EnterTransition.None togetherWith ExitTransition.None else fadeIn(tween(260, delayMillis = 80, easing = Settle)) togetherWith fadeOut(tween(110)) },
             label = "launcher-hero",
             modifier = Modifier.align(Alignment.BottomStart),
-        ) { (r, hero) ->
-            Column(Modifier.padding(bottom = 14.dp).width(520.dp)) {
-                val kicker = when (r) {
-                    null -> if (hero != null) "FOR YOU" else ""
-                    else -> "CONTINUE"
-                }
-                if (kicker.isNotEmpty()) Text(kicker, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, color = LocalAccent.current)
-                Gap(4.dp)
-                Text(r?.title ?: hero?.title.orEmpty(), fontFamily = Type.display(), fontSize = 36.sp, fontWeight = FontWeight.Bold, color = Color.White,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val line = r?.line ?: hero?.overview.orEmpty()
-                if (line.isNotEmpty()) {
-                    Gap(6.dp)
-                    Text(line, fontSize = 13.sp, color = Color(0xD9FFFFFF), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        ) { s ->
+            Column(Modifier.padding(bottom = 10.dp).width(560.dp)) {
+                when (s) {
+                    is Resume.FromCue -> TitleTop(api, "CONTINUE", s.tile, s.tile.episodeLine)
+                    is Tile -> TitleTop(api, "FOR YOU", s, s.episodeLine)
+                    is Resume.FromApp -> {
+                        Kicker("CONTINUE  ·  ${s.app.ifEmpty { "Another app" }.uppercase()}")
+                        Gap(6.dp)
+                        BigTitle(s.title)
+                        Gap(6.dp)
+                        Text(s.line, fontSize = 13.sp, color = Color(0xD9FFFFFF), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    is Channel -> {
+                        Kicker("●  LIVE  ·  ${s.name.uppercase()}", Color(0xFFFF6B6B))
+                        Gap(6.dp)
+                        BigTitle(s.now?.title ?: s.name)
+                        s.now?.let { now ->
+                            Gap(8.dp)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Until " + android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(now.stop)),
+                                    fontSize = 13.sp, color = Color(0xD9FFFFFF))
+                                HGap(12.dp)
+                                Box(Modifier.width(160.dp).height(3.dp).drawBehind {
+                                    drawRect(Color(0x40FFFFFF))
+                                    drawRect(Color.White, size = size.copy(width = size.width * now.progress()))
+                                })
+                            }
+                        }
+                    }
+                    else -> {}
                 }
             }
         }
     }
+}
+
+private fun heroKey(s: Any?): String = when (s) {
+    is Resume -> s.key
+    is Tile -> "t-" + s.key
+    is Channel -> "ch-" + s.id
+    else -> ""
+}
+
+@Composable
+private fun Kicker(text: String, color: Color = LocalAccent.current) {
+    Text(text, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, color = color, maxLines = 1)
+}
+
+@Composable
+private fun BigTitle(text: String) {
+    Text(text, fontFamily = Type.display(), fontSize = 38.sp, fontWeight = FontWeight.Bold, color = Color.White,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+// A Cue title at the top: its logo art where it has one, then the year,
+// the episode and the rating as small chips, and a line about it.
+@Composable
+private fun TitleTop(api: CueApi, kicker: String, t: Tile, episode: String) {
+    val ex = rememberExtras(api, t.kind, t.tmdbId, ask = t.tmdbId > 0)
+    Kicker(kicker)
+    Gap(8.dp)
+    TitleMark(t.title, ex?.logo, maxWidth = 420.dp, maxHeight = 78.dp, fontSize = 38.sp)
+    Gap(10.dp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val bits = listOfNotNull(t.year?.toString(), if (t.kind == "tv") "Series" else "Film")
+        Text(bits.joinToString("   "), fontSize = 13.sp, color = Color(0xD9FFFFFF))
+        if (episode.isNotEmpty()) {
+            HGap(12.dp)
+            Chip(episode.substringBefore(" · "))
+        }
+        t.rating?.takeIf { it > 0 }?.let {
+            HGap(8.dp)
+            Chip("★ " + String.format(java.util.Locale.US, "%.1f", it), LocalAccent.current)
+        }
+    }
+    val about = t.recap ?: t.episodeTitle?.let { "“$it”" } ?: t.overview
+    if (!about.isNullOrEmpty()) {
+        Gap(8.dp)
+        Text(about, fontSize = 13.sp, color = Color(0xB3FFFFFF), maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 18.sp)
+    }
+}
+
+// A small outlined label (the episode, the rating).
+@Composable
+private fun Chip(text: String, colour: Color = Color(0x66FFFFFF)) {
+    Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1,
+        modifier = Modifier.border(1.dp, colour, RoundedCornerShape(5.dp)).padding(horizontal = 7.dp, vertical = 2.dp))
 }
 
 // A row's name (and a few words beside it), then its things, sideways.
@@ -430,29 +520,117 @@ private fun LaunchCard(
     ) { Box(Modifier.fillMaxSize()) { content(focused) } }
 }
 
-// Continue watching: a rounded pill, its picture at the left, the name and
-// where you are beside it; white when highlighted.
+// ---- Picture cards ----
+//
+// A card whose picture fills it, drawn in one pass: the picture is painted
+// as a rounded shape (a shader), with the shade under the words, the
+// progress bar and the highlight's white edge in the same pass. Nothing is
+// clipped and no extra layers are made, which is what made the home screen
+// slow on a TV with a weak chip.
+
+private val artCache = android.util.LruCache<String, ImageBitmap>(48)
+
+// A picture, at about the size it's shown, kept for the next time.
 @Composable
-private fun ResumePill(r: Resume, memory: FocusMemory, memKey: String, onFocus: () -> Unit, onClick: () -> Unit) {
-    // Light mode: less rounded, so the picture's square corners sit inside the edge.
-    LaunchCard(memory, memKey, 280.dp, 66.dp, if (lightMode()) 14.dp else 33.dp, onFocus, onClick, focusedFill = Color(0xF2FFFFFF)) { focused ->
-        Row(Modifier.fillMaxSize().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(96.dp, 54.dp).roundIfFast(27.dp).background(Panel)) {
-                r.image?.let { AsyncImage(model = it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
-                r.progress?.let { p ->
-                    Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 14.dp, vertical = 6.dp).fillMaxWidth().height(3.dp)
-                        .background(Color(0x66FFFFFF))) {
-                        Box(Modifier.fillMaxWidth(p).fillMaxHeight().background(Color.White))
-                    }
+private fun rememberArt(url: String?, w: androidx.compose.ui.unit.Dp, h: androidx.compose.ui.unit.Dp): ImageBitmap? {
+    val ctx = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    var art by remember(url) { mutableStateOf(url?.let { artCache.get(it) }) }
+    LaunchedEffect(url) {
+        if (url == null || art != null) return@LaunchedEffect
+        val (pw, ph) = with(density) { w.roundToPx() to h.roundToPx() }
+        val req = coil.request.ImageRequest.Builder(ctx).data(url).size(pw, ph).scale(coil.size.Scale.FILL).allowHardware(false).build()
+        val result = runCatching { coil.Coil.imageLoader(ctx).execute(req) }.getOrNull() as? coil.request.SuccessResult
+        (result?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.asImageBitmap()?.let {
+            artCache.put(url, it)
+            art = it
+        }
+    }
+    return art
+}
+
+// The picture filling a box, cropped to it, as a brush.
+private fun cropBrush(img: ImageBitmap, w: Float, h: Float): Brush {
+    val b = img.asAndroidBitmap()
+    val s = maxOf(w / b.width, h / b.height)
+    val m = android.graphics.Matrix().apply {
+        setScale(s, s)
+        postTranslate((w - b.width * s) / 2f, (h - b.height * s) / 2f)
+    }
+    return ShaderBrush(android.graphics.BitmapShader(b, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP).apply { setLocalMatrix(m) })
+}
+
+@Composable
+private fun ArtCard(
+    memory: FocusMemory, memKey: String, width: androidx.compose.ui.unit.Dp, height: androidx.compose.ui.unit.Dp,
+    onFocus: () -> Unit, onClick: () -> Unit,
+    art: ImageBitmap? = null, fill: Brush = SolidColor(Color(0xFF1B1C21)), shade: Boolean = true, progress: Float? = null,
+    content: @Composable BoxScope.(focused: Boolean) -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val light = lightMode()
+    val grow by androidx.compose.animation.core.animateFloatAsState(if (focused) 1.05f else 1f,
+        if (light) androidx.compose.animation.core.snap() else androidx.compose.animation.core.tween(160, easing = Settle), label = "grow")
+    Box(
+        Modifier.size(width, height)
+            .zIndex(if (focused) 1f else 0f)
+            .graphicsLayer { scaleX = grow; scaleY = grow }
+            .focusRequester(memory.requester(memKey))
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) {
+                    memory.key = memKey
+                    onFocus()
                 }
             }
-            HGap(12.dp)
-            Column(Modifier.weight(1f)) {
-                Text(r.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (focused) Color(0xFF0B0B0C) else Color.White,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(r.line, fontSize = 10.sp, color = if (focused) Color(0xFF52525B) else Dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            .onKeyEvent {
+                val ok = it.key == Key.DirectionCenter || it.key == Key.Enter || it.key == Key.NumPadEnter
+                if (ok && it.type == KeyEventType.KeyUp) onClick()
+                ok
             }
-            HGap(8.dp)
+            .focusable()
+            .drawWithCache {
+                val r = CornerRadius(12.dp.toPx())
+                val pic = art?.let { cropBrush(it, size.width, size.height) }
+                val under = Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xE6000000))
+                val edge = Stroke(3.dp.toPx())
+                val inset = 12.dp.toPx()
+                val barY = size.height - 8.dp.toPx()
+                val barH = 3.dp.toPx()
+                onDrawWithContent {
+                    drawRoundRect(pic ?: fill, cornerRadius = r)
+                    if (shade) drawRoundRect(under, cornerRadius = r)
+                    drawContent()
+                    progress?.let { p ->
+                        val w = size.width - inset * 2
+                        drawRect(Color(0x55FFFFFF), topLeft = Offset(inset, barY), size = Size(w, barH))
+                        drawRect(LocalAccentColor ?: Color.White, topLeft = Offset(inset, barY), size = Size(w * p.coerceIn(0f, 1f), barH))
+                    }
+                    if (focused) drawRoundRect(Color.White, cornerRadius = r, style = edge)
+                }
+            },
+    ) { content(focused) }
+}
+
+// Set while drawing the home screen: the profile's colour, for the progress bars.
+private var LocalAccentColor: Color? = null
+
+// Continue watching: the picture fills the card; the name (or its logo art)
+// and the episode at the bottom, over a shade, and how far you are.
+@Composable
+private fun ResumeCard(api: CueApi, r: Resume, memory: FocusMemory, memKey: String, onFocus: () -> Unit, onClick: () -> Unit) {
+    val art = rememberArt(r.image, 248.dp, 140.dp)
+    val logo = (r as? Resume.FromCue)?.tile?.let { t -> rememberExtras(api, t.kind, t.tmdbId, ask = t.tmdbId > 0)?.logo }
+    ArtCard(memory, memKey, 248.dp, 140.dp, onFocus, onClick, art = art, progress = r.progress) {
+        Column(Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 12.dp, bottom = 16.dp)) {
+            if (!logo.isNullOrEmpty()) {
+                AsyncImage(model = logo, contentDescription = r.title, contentScale = ContentScale.Fit, alignment = Alignment.BottomStart,
+                    modifier = Modifier.widthIn(max = 150.dp).heightIn(max = 38.dp))
+            } else {
+                Text(r.title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Gap(2.dp)
+            Text(r.line, fontSize = 10.sp, color = Color(0xCCFFFFFF), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -460,27 +638,32 @@ private fun ResumePill(r: Resume, memory: FocusMemory, memKey: String, onFocus: 
 // The full TV guide, first in the Live TV row.
 @Composable
 private fun GuideTile(memory: FocusMemory, memKey: String, onFocus: () -> Unit, onClick: () -> Unit) {
-    LaunchCard(memory, memKey, 150.dp, 84.dp, 16.dp, onFocus, onClick, fill = Color(0xFF3A1318), focusedFill = Color(0xFF5A1C24)) {
-        Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.Bottom) {
-            Text("● LIVE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFF6B6B))
-            Text("TV Guide", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+    ArtCard(memory, memKey, 150.dp, 140.dp, onFocus, onClick,
+        fill = Brush.linearGradient(listOf(Color(0xFF6B1525), Color(0xFF2A0C14))), shade = false) {
+        Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
+            Text("●  LIVE", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, color = Color(0xFFFF8A8A))
+            Gap(2.dp)
+            Text("TV Guide", fontFamily = Type.display(), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
         }
     }
 }
 
-// A channel on now: its logo, its name and what's on.
+// A channel on now: its logo big, LIVE, what's on and how far through.
 @Composable
-private fun ChannelPill(api: CueApi, ch: Channel, memory: FocusMemory, memKey: String, onFocus: () -> Unit, onClick: () -> Unit) {
-    LaunchCard(memory, memKey, 250.dp, 84.dp, 16.dp, onFocus, onClick) {
-        Row(Modifier.fillMaxSize().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(64.dp, 40.dp).background(Color(0x14FFFFFF), RoundedCornerShape(8.dp))) {
-                ChannelLogo(api, ch, Modifier.fillMaxSize().padding(4.dp))
+private fun ChannelCard(api: CueApi, ch: Channel, memory: FocusMemory, memKey: String, onFocus: () -> Unit, onClick: () -> Unit) {
+    ArtCard(memory, memKey, 248.dp, 140.dp, onFocus, onClick,
+        fill = Brush.verticalGradient(listOf(Color(0xFF26272E), Color(0xFF16171B))), shade = false, progress = ch.now?.progress()) {
+        Row(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Top) {
+            Box(Modifier.size(84.dp, 44.dp).background(Color(0x14FFFFFF), RoundedCornerShape(8.dp))) {
+                ChannelLogo(api, ch, Modifier.fillMaxSize().padding(5.dp))
             }
-            HGap(10.dp)
-            Column(Modifier.weight(1f)) {
-                Text(ch.name, fontSize = 11.sp, color = Dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(ch.now?.title.orEmpty(), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 16.sp)
-            }
+            Spacer(Modifier.weight(1f))
+            Text("LIVE", fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, color = Color.White,
+                modifier = Modifier.background(Color(0xFFD7263D), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
+        }
+        Column(Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 12.dp, bottom = 16.dp)) {
+            Text(ch.now?.title.orEmpty(), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(ch.name, fontSize = 10.sp, color = Dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
