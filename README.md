@@ -1,5 +1,11 @@
 # Cue Home
 
+> **Cue Home has moved into Cue's repository** (jhipsman/cueapp, `android/`),
+> as a second build of the Cue TV app: the same code, so every new feature
+> reaches both. Install it from your Cue server, `http://<server>:8264/home.apk`
+> (or cueapp's home-latest release); it installs over this one. This
+> repository is kept for its history only.
+
 A home screen for Google TV and Android TV, built on Cue. The remote's Home
 button opens it; on it you see what you were watching (from Cue, and from
 Netflix and the other apps), Live TV on now, your streaming services and
